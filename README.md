@@ -33,6 +33,12 @@ The same boards are also a screen saver:
 If `pkgman add-repo` fails with `Operation not supported`, the network kit of
 that image has no TLS; use `http://` instead of `https://`.
 
+Or with one command, which picks the repository for the architecture by itself ([how it works](https://github.com/rainygirl/renkuos-rappmarket#install-with-one-command)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rdepartures
+```
+
 ## Airports
 
 Seoul Incheon (ICN), Tokyo Narita (NRT), Hong Kong (HKG), London Heathrow

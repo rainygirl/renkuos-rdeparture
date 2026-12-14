@@ -33,6 +33,12 @@ pkgman install rdepartures
 ネットワークキットには TLS がありません。`https://` の代わりに `http://` を
 使ってください。
 
+または 1 行のコマンドでも入れられます。アーキテクチャに合うリポジトリを自動で選びます ([説明](https://github.com/rainygirl/renkuos-rappmarket/blob/main/README.ja.md)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rdepartures
+```
+
 ## 空港
 
 仁川 (ICN)、成田 (NRT)、香港 (HKG)、ヒースロー (LHR)、シャルル・ド・ゴール (CDG)、

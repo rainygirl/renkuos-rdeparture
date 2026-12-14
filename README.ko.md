@@ -32,6 +32,12 @@ Heros Condensed Bold)도 패키지가 함께 설치합니다.
 `pkgman add-repo`가 `Operation not supported`로 실패하면 그 이미지의 네트워크
 킷에 TLS가 없는 것입니다. `https://` 대신 `http://`를 사용하세요.
 
+또는 명령 한 줄로 설치할 수도 있습니다. 아키텍처에 맞는 저장소를 알아서 고릅니다([설명](https://github.com/rainygirl/renkuos-rappmarket/blob/main/README.ko.md)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rdepartures
+```
+
 ## 공항
 
 인천(ICN), 나리타(NRT), 홍콩(HKG), 히드로(LHR), 샤를 드골(CDG), 밀라노 말펜사(MXP),
