@@ -145,6 +145,30 @@ Ogni stazione segue la sua ora locale, ora legale compresa.
 
 Il puntatore del mouse si nasconde dopo tre secondi.
 
+## Attenua di notte
+
+Nel menu dell'ingranaggio c'è **Attenua di notte**: si attiva, e si sceglie
+quando comincia la notte (**Dalle**, dalle 18:00 alle 02:00), quando finisce
+(**Alle**, dalle 04:00 alle 10:00) e quanto resta luminoso il tabellone
+(**Luminosità**, dal 10 al 70 %). Il tabellone allora si abbassa piano nella
+prima mezz'ora della notte e torna su nell'ultima, secondo l'orologio del
+computer. È spento finché non lo si attiva; l'impostazione è salvata in
+`~/config/settings/RDepartures_dimming`, una riga per voce:
+
+```
+dim on
+from 22:00
+until 07:00
+brightness 30
+```
+
+## Leggero sulla CPU
+
+Vengono ridisegnate solo le palette che girano e le fermate che scorrono, e
+tra un cambio e l'altro il tabellone non si sveglia affatto: dorme fino alla
+prossima paletta, lingua, pagina o minuto, mentre prima si svegliava 30
+volte al secondo qualunque cosa mostrasse.
+
 ## Compilare dai sorgenti
 
 Su Haiku:
@@ -161,7 +185,9 @@ anche su un ibrido x86 a 32 bit (gcc2).
 
 Su una macchina con Docker, `tools/cross-build.sh all` compila in modo
 incrociato `dist/x86/` (con il compilatore x86 secondario dell'ibrido, non gcc2),
-`dist/x86_64/` e `dist/arm64/`.
+`dist/x86_64/` e `dist/arm64/`, e poi `tools/make-hpkg.sh all` ne fa i
+pacchetti in `dist/`: `rdepartures_x86-<versione>-x86_gcc2.hpkg`,
+`rdepartures-<versione>-x86_64.hpkg` e `rdepartures-<versione>-arm64.hpkg`.
 
 `RDepartures --snapshot board.png --size 1600x768 --airport VCE` disegna il
 tabellone fuori schermo e lo salva, per controllarlo senza uno schermo. Prima

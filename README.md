@@ -142,6 +142,29 @@ Each station keeps its own local time, summer time included.
 
 The mouse pointer hides after three seconds.
 
+## Night dimming
+
+The gear menu has **Dim at night**: turn it on, and pick when the night
+starts (**From**, 18:00 to 02:00), when it ends (**Until**, 04:00 to 10:00)
+and how bright the board stays (**Brightness**, 10 to 70 %). The board then
+fades down over the first half hour of the night and back up over the last,
+by the computer's own clock. It is off until turned on; the setting is kept
+in `~/config/settings/RDepartures_dimming`, a line each:
+
+```
+dim on
+from 22:00
+until 07:00
+brightness 30
+```
+
+## Light on the CPU
+
+Only the flaps that are turning and the stations that are scrolling are
+redrawn, and between changes the board does not wake at all: it sleeps until
+the next flap, language, page or minute, where it used to wake 30 times a
+second whatever it showed.
+
 ## Build from source
 
 On Haiku:
@@ -158,7 +181,9 @@ x86 (gcc2) hybrid as well.
 
 On a workstation with Docker, `tools/cross-build.sh all` cross-builds
 `dist/x86/` (with the x86 hybrid's secondary x86 compiler, not gcc2),
-`dist/x86_64/` and `dist/arm64/`.
+`dist/x86_64/` and `dist/arm64/`, and then `tools/make-hpkg.sh all` packages
+them in `dist/`: `rdepartures_x86-<version>-x86_gcc2.hpkg`,
+`rdepartures-<version>-x86_64.hpkg` and `rdepartures-<version>-arm64.hpkg`.
 
 `RDepartures --snapshot board.png --size 1600x768 --airport CDG` renders the
 board off-screen and saves it, for checking it without a screen. Quit a
