@@ -16,6 +16,7 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <Menu.h>
 #include <MenuItem.h>
 #include <MessageRunner.h>
 #include <PopUpMenu.h>
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 
 extern int64 gTimeOffset;
@@ -38,6 +40,21 @@ static const bigtime_t kPhaseLength = 8000000;
 static const bigtime_t kRattleStep = 70000;
 static const bigtime_t kFinalStep = 130000;
 static const bigtime_t kAirlineStep = 110000;
+// A frame while something moves; nothing moving, the board sleeps until the
+// next thing that changes it, but never longer than kLongestSleep.
+static const bigtime_t kFrame = 33333;
+static const bigtime_t kLongestSleep = 10000000;
+// Night dimming fades in and out over this many seconds, and a change from
+// the menu over a few frames of this many steps (of 255).
+static const int kDimRamp = 30 * 60;
+static const int kDimStep = 12;
+
+enum {
+	MSG_DIM_TOGGLE = 'dimt',
+	MSG_DIM_FROM = 'dimf',
+	MSG_DIM_UNTIL = 'dimu',
+	MSG_DIM_LEVEL = 'diml'
+};
 
 static const rgb_color kBackground = { 8, 10, 16, 255 };
 static const rgb_color kHeader = { 0, 0, 0, 255 };
@@ -217,6 +234,17 @@ BoardView::BoardView(BRect frame, int airport)
 	fRandom(12345)
 {
 	SetViewColor(B_TRANSPARENT_COLOR);
+	fMarqueeDrawn = -1;
+	fMarqueeNext = 0;
+	fRunnerPeriodic = false;
+	fNextTick = 0;
+	fShownMinute = -1;
+	fDim.enabled = false;
+	fDim.from = 22 * 60;
+	fDim.until = 7 * 60;
+	fDim.brightness = 30;
+	fSaveDim = NULL;
+	fDimAlpha = 0;
 	fFaces = new FaceEntry[fFaceCapacity];
 	for (int i = 0; i < fFaceCapacity; i++)
 		fFaces[i].face = NULL;
@@ -239,17 +267,24 @@ BoardView::AttachedToWindow()
 	MakeFocus(true);
 	if (fBoard == NULL || Bounds() != fBounds)
 		LayoutBoard(Bounds());
-	BMessage tick(MSG_TICK);
-	fRunner = new BMessageRunner(BMessenger(this), &tick, 33333);
 	fLastMouse = system_time();
+	Tick();
 }
 
 
 void
 BoardView::Draw(BRect updateRect)
 {
-	if (fBoard != NULL)
-		DrawBitmap(fBoard, updateRect, updateRect);
+	if (fBoard == NULL)
+		return;
+	DrawBitmap(fBoard, updateRect, updateRect);
+	if (fDimAlpha > 0) {
+		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
+		SetHighColor(0, 0, 0, fDimAlpha);
+		FillRect(updateRect);
+		SetDrawingMode(B_OP_COPY);
+	}
 }
 
 
@@ -258,6 +293,7 @@ BoardView::FrameResized(float width, float height)
 {
 	LayoutBoard(Bounds());
 	Invalidate();
+	Tick();
 }
 
 
@@ -294,6 +330,11 @@ void
 BoardView::MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
 {
 	fLastMouse = system_time();
+	// Asleep for longer than the pointer may stay: wake up to hide it.
+	if (fNextTick > fLastMouse + 3000000 + 500000) {
+		fNextTick = fLastMouse + 3000000 + 1000;
+		_Schedule(fLastMouse);
+	}
 }
 
 
@@ -341,8 +382,7 @@ BoardView::SetAirport(int index)
 	if (fStation >= 0) {
 		save_airport_setting(kStations[fStation].code);
 		fStationKey = -1;
-		if (fBoard != NULL)
-			_TickStation(fPhaseStart);
+		Tick();
 		return;
 	}
 	fAirport = index;
@@ -358,6 +398,7 @@ BoardView::SetAirport(int index)
 			_Compose(fCells[i], fPhaseStart);
 		_UpdateContent(true);
 		_Invalidate();
+		Tick();
 	}
 }
 
@@ -1081,8 +1122,39 @@ BoardView::Tick()
 	if (fBoard == NULL)
 		return;
 	bigtime_t now = system_time();
+	bigtime_t next = now + kLongestSleep;
+	bigtime_t later = _NextMinute(now);
+	if (later < next)
+		next = later;
+
+	_UpdateDim(now);
+	if (fDimAlpha != _DimTarget(&later))
+		later = now + kFrame;
+	if (later < next)
+		next = later;
+
+	if (Window() != NULL && fLastMouse <= now) {
+		if (now - fLastMouse > 3000000) {
+			be_app->ObscureCursor();
+			fLastMouse = now + 3600000000LL;
+		} else if (fLastMouse + 3000000 + 1000 < next)
+			next = fLastMouse + 3000000 + 1000;
+	}
+
 	if (fStation >= 0) {
 		_TickStation(now);
+		const Station& station = kStations[fStation];
+		bigtime_t length = station.style == STYLE_UK ? 5000000
+			: station.style == STYLE_SYDNEY ? 0 : kStationLangLength;
+		if (length > 0 && fFixedPhase < 0) {
+			later = fPhaseStart + ((now - fPhaseStart) / length + 1) * length;
+			if (later < next)
+				next = later;
+		}
+		if (fMarqueeCount > 0 && fMarqueeNext < next)
+			next = fMarqueeNext;
+		fNextTick = next;
+		_Schedule(now);
 		return;
 	}
 
@@ -1092,15 +1164,28 @@ BoardView::Tick()
 			fFooter++;
 		fPhaseStart = now;
 		_UpdateContent(true);
-	} else if (now - fLastUpdate >= 1000000)
+	} else if ((time(NULL) + gTimeOffset) / 60 != fShownMinute)
 		_UpdateContent(false);
+	if (fFixedPhase < 0 && fPhaseStart + kPhaseLength < next)
+		next = fPhaseStart + kPhaseLength;
 
-	BRegion dirty;
+	// The cells drawn this frame, as runs along a row: one rectangle for a
+	// row of flaps instead of one for each (short gaps are taken in too;
+	// what is under them is in the bitmap unchanged), which keeps the
+	// region small for the app_server and for a screen saver's copy.
+	fFrameDirty.MakeEmpty();
+	BRect run;
+	bool inRun = false;
 	for (int i = 0; i < fCellCount; i++) {
 		Cell& cell = fCells[i];
 		if (!cell.flipping) {
-			if (cell.queued == 0 || now < cell.startAt)
+			if (cell.queued == 0)
 				continue;
+			if (now < cell.startAt) {
+				if (cell.startAt < next)
+					next = cell.startAt;
+				continue;
+			}
 			cell.flipping = true;
 			cell.stepStart = now;
 		}
@@ -1116,17 +1201,202 @@ BoardView::Tick()
 			cell.stepStart = now;
 		}
 		_Compose(cell, now);
-		dirty.Include(cell.frame);
-	}
-
-	if (Window() != NULL) {
-		if (now - fLastMouse > 3000000) {
-			be_app->ObscureCursor();
-			fLastMouse = now + 3600000000LL;
+		if (inRun && cell.frame.top == run.top
+			&& cell.frame.bottom == run.bottom && cell.frame.left > run.right
+			&& cell.frame.left - run.right <= fCW * 3) {
+			run.right = cell.frame.right;
+		} else {
+			if (inRun)
+				fFrameDirty.Include(run);
+			run = cell.frame;
+			inRun = true;
 		}
+		// The face it settled on is drawn; a next flip needs frames.
+		if (cell.queued > 0)
+			next = now + kFrame;
 	}
-	if (dirty.CountRects() > 0)
-		_Invalidate(&dirty);
+	if (inRun)
+		fFrameDirty.Include(run);
+
+	if (fFrameDirty.CountRects() > 0)
+		_Invalidate(&fFrameDirty);
+	fNextTick = next;
+	_Schedule(now);
+}
+
+
+// The next time the wall clock turns a minute, in system_time(), with a
+// little to spare. The clock, the timetable and the remarks change only
+// then.
+bigtime_t
+BoardView::_NextMinute(bigtime_t now) const
+{
+	bigtime_t usecs = real_time_clock_usecs();
+	return now + 60000000 - usecs % 60000000 + 20000;
+}
+
+
+// Keeps the view ticking: every frame while something moves (one message
+// runner, left running), else once, when fNextTick comes. Without a window
+// whoever drives Tick() reads NextTick() instead.
+void
+BoardView::_Schedule(bigtime_t now)
+{
+	if (Window() == NULL)
+		return;
+	BMessage tick(MSG_TICK);
+	bigtime_t wait = fNextTick - now;
+	if (wait <= kFrame * 3 / 2) {
+		if (fRunner == NULL || !fRunnerPeriodic) {
+			delete fRunner;
+			fRunner = new BMessageRunner(BMessenger(this), &tick, kFrame);
+			fRunnerPeriodic = true;
+		}
+		return;
+	}
+	delete fRunner;
+	fRunner = new BMessageRunner(BMessenger(this), &tick, wait, 1);
+	fRunnerPeriodic = false;
+}
+
+
+// #pragma mark - night dimming
+
+
+static const char*
+dim_text(int lang, int what)
+{
+	// Dim at night, On, From, Until, Brightness
+	static const char* kText[][5] = {
+		{ "Dim at night", "On", "From", "Until", "Brightness" },
+		{ "밤에 어둡게", "켜기", "시작", "끝", "밝기" },
+		{ "夜間は暗く", "オン", "開始", "終了", "明るさ" },
+		{ "Atténuer la nuit", "Activé", "De", "À", "Luminosité" },
+		{ "Attenua di notte", "Attiva", "Dalle", "Alle", "Luminosità" },
+		{ "夜間調暗", "開啟", "開始", "結束", "亮度" },
+	};
+	int row = 0;
+	switch (lang) {
+		case LANG_KO: row = 1; break;
+		case LANG_JA: row = 2; break;
+		case LANG_FR: row = 3; break;
+		case LANG_IT: row = 4; break;
+		case LANG_ZHT: row = 5; break;
+	}
+	return kText[row][what];
+}
+
+
+void
+BoardView::SetDimSchedule(const DimSchedule& schedule)
+{
+	fDim = schedule;
+	if (fDim.brightness < 5)
+		fDim.brightness = 5;
+	if (fDim.brightness > 100)
+		fDim.brightness = 100;
+	fDim.from = (fDim.from % 1440 + 1440) % 1440;
+	fDim.until = (fDim.until % 1440 + 1440) % 1440;
+	if (Window() != NULL)
+		Tick();
+}
+
+
+// How dark the board should be now, 0 .. 255, and in *next when that may
+// change.
+int
+BoardView::_DimTarget(bigtime_t* next) const
+{
+	bigtime_t now = system_time();
+	*next = now + kLongestSleep;
+	if (!fDim.enabled)
+		return 0;
+	time_t t = time(NULL);
+	struct tm local;
+	localtime_r(&t, &local);
+	int second = local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec;
+	int length = ((fDim.until - fDim.from) * 60 + 86400) % 86400;
+	int into = (second - fDim.from * 60 + 86400) % 86400;
+	if (length == 0 || into >= length)
+		return 0;
+	int left = length - into;
+	int ramp = length / 2 < kDimRamp ? length / 2 : kDimRamp;
+	float f = 1;
+	if (ramp > 0 && into < ramp)
+		f = (float)into / ramp;
+	if (ramp > 0 && left < ramp && (float)left / ramp < f)
+		f = (float)left / ramp;
+	if (f < 1)
+		*next = now + 2000000;
+	int darkest = 255 * (100 - fDim.brightness) / 100;
+	return (int)(darkest * f + 0.5f);
+}
+
+
+// Moves the dimming towards what it should be: at once for the slow fades
+// of the schedule, over a few frames when it was changed from the menu.
+void
+BoardView::_UpdateDim(bigtime_t now)
+{
+	bigtime_t next;
+	int target = _DimTarget(&next);
+	if (target == fDimAlpha)
+		return;
+	if (abs(target - fDimAlpha) <= kDimStep)
+		fDimAlpha = target;
+	else
+		fDimAlpha += target > fDimAlpha ? kDimStep : -kDimStep;
+	if (Window() != NULL)
+		Invalidate();
+}
+
+
+void
+BoardView::_AddDimMenu(BMenu* parent, int lang)
+{
+	BMenu* menu = new BMenu(dim_text(lang, 0));
+	BMenuItem* on = new BMenuItem(dim_text(lang, 1),
+		new BMessage(MSG_DIM_TOGGLE));
+	on->SetMarked(fDim.enabled);
+	menu->AddItem(on);
+	menu->AddSeparatorItem();
+
+	static const int kFrom[] = { 18, 19, 20, 21, 22, 23, 0, 1, 2 };
+	static const int kUntil[] = { 4, 5, 6, 7, 8, 9, 10 };
+	static const int kLevels[] = { 10, 20, 30, 50, 70 };
+	char label[32];
+
+	BMenu* from = new BMenu(dim_text(lang, 2));
+	for (unsigned i = 0; i < sizeof(kFrom) / sizeof(kFrom[0]); i++) {
+		BMessage* message = new BMessage(MSG_DIM_FROM);
+		message->AddInt32("minutes", kFrom[i] * 60);
+		snprintf(label, sizeof(label), "%02d:00", kFrom[i]);
+		BMenuItem* item = new BMenuItem(label, message);
+		item->SetMarked(fDim.from == kFrom[i] * 60);
+		from->AddItem(item);
+	}
+	BMenu* until = new BMenu(dim_text(lang, 3));
+	for (unsigned i = 0; i < sizeof(kUntil) / sizeof(kUntil[0]); i++) {
+		BMessage* message = new BMessage(MSG_DIM_UNTIL);
+		message->AddInt32("minutes", kUntil[i] * 60);
+		snprintf(label, sizeof(label), "%02d:00", kUntil[i]);
+		BMenuItem* item = new BMenuItem(label, message);
+		item->SetMarked(fDim.until == kUntil[i] * 60);
+		until->AddItem(item);
+	}
+	BMenu* level = new BMenu(dim_text(lang, 4));
+	for (unsigned i = 0; i < sizeof(kLevels) / sizeof(kLevels[0]); i++) {
+		BMessage* message = new BMessage(MSG_DIM_LEVEL);
+		message->AddInt32("percent", kLevels[i]);
+		snprintf(label, sizeof(label), "%d%%", kLevels[i]);
+		BMenuItem* item = new BMenuItem(label, message);
+		item->SetMarked(fDim.brightness == kLevels[i]);
+		level->AddItem(item);
+	}
+	menu->AddItem(from);
+	menu->AddItem(until);
+	menu->AddItem(level);
+	parent->AddItem(menu);
 }
 
 
@@ -1169,6 +1439,7 @@ void
 BoardView::_UpdateContent(bool phaseChanged)
 {
 	fLastUpdate = system_time();
+	fShownMinute = (time(NULL) + gTimeOffset) / 60;
 	const Airport& airport = kAirports[fAirport];
 	int64 now = airport_local_minutes(airport, time(NULL) + gTimeOffset);
 	int lang = _PhaseLang();
@@ -1320,12 +1591,15 @@ BoardView::_DrawGear(BView* view, rgb_color color, rgb_color background)
 void
 BoardView::_Invalidate(const BRegion* region)
 {
-	if (region != NULL)
-		fPending.Include(region);
-	else if (fBoard != NULL)
-		fPending.Include(fBoard->Bounds());
-	if (Window() == NULL)
+	// Kept for TakeDirty() only when there is no window to invalidate:
+	// in a window it would only grow.
+	if (Window() == NULL) {
+		if (region != NULL)
+			fPending.Include(region);
+		else if (fBoard != NULL)
+			fPending.Include(fBoard->Bounds());
 		return;
+	}
 	if (region != NULL)
 		Invalidate(region);
 	else
@@ -1438,13 +1712,41 @@ BoardView::_ShowMenu(BPoint where)
 		case LANG_ZHT: quit = "結束"; break;
 	}
 	menu.AddSeparatorItem();
+	_AddDimMenu(&menu, lang);
+	menu.AddSeparatorItem();
 	menu.AddItem(new BMenuItem(quit, new BMessage(B_QUIT_REQUESTED)));
 
 	BMenuItem* chosen = menu.Go(ConvertToScreen(where), false, true);
 	if (chosen == NULL)
 		return;
 	BMessage* message = chosen->Message();
-	if (message->what == B_QUIT_REQUESTED)
+	DimSchedule dim = fDim;
+	int32 value;
+	switch (message->what) {
+		case MSG_DIM_TOGGLE:
+			dim.enabled = !dim.enabled;
+			break;
+		case MSG_DIM_FROM:
+		case MSG_DIM_UNTIL:
+		case MSG_DIM_LEVEL:
+			// Picking a time or a level means wanting it on.
+			dim.enabled = true;
+			if (message->FindInt32("minutes", &value) == B_OK) {
+				if (message->what == MSG_DIM_FROM)
+					dim.from = value;
+				else
+					dim.until = value;
+			}
+			if (message->FindInt32("percent", &value) == B_OK)
+				dim.brightness = value;
+			break;
+	}
+	if (message->what == MSG_DIM_TOGGLE || message->what == MSG_DIM_FROM
+		|| message->what == MSG_DIM_UNTIL || message->what == MSG_DIM_LEVEL) {
+		SetDimSchedule(dim);
+		if (fSaveDim != NULL)
+			fSaveDim(fDim);
+	} else if (message->what == B_QUIT_REQUESTED)
 		be_app->PostMessage(B_QUIT_REQUESTED);
 	else {
 		int32 index;
@@ -1548,11 +1850,6 @@ BoardView::_TickStation(bigtime_t now)
 	}
 	if (station.style == STYLE_KORAIL || station.style == STYLE_SYDNEY)
 		_DrawMarquees(now);
-
-	if (Window() != NULL && now - fLastMouse > 3000000) {
-		be_app->ObscureCursor();
-		fLastMouse = now + 3600000000LL;
-	}
 }
 
 
@@ -1930,7 +2227,7 @@ BoardView::_DrawSeoul(int lang, int64 now)
 		_DrawIn(v, service.dest[lang], BRect(xs[2] + 6, y, xs[3] - 8,
 			y + rowH - 1), rowH * 0.6f, kLedText, ALIGN_LEFT, &fFallback);
 		// After the destination, small, the stations it stops at: they
-		// scroll, redrawn on every tick by _DrawMarquees().
+		// scroll, redrawn by _DrawMarquees() whenever they have moved.
 		BFont destFont(font_for(service.dest[lang], fFallback, fFallback,
 			fCJK));
 		destFont.SetSize(rowH * 0.6f);
@@ -2527,8 +2824,8 @@ BoardView::_DrawSydney(int64 now)
 			lines++;
 			s = *end == '\0' ? end : end + 1;
 		}
-		// More stations than lines: they scroll up, redrawn on every tick
-		// by _DrawMarquees().
+		// More stations than lines: they scroll up, redrawn by
+		// _DrawMarquees() whenever they have moved.
 		if (*s != '\0' && lines > 0 && fMarqueeCount < 16) {
 			int total = 1;
 			for (const char* c = run.stops; *c != '\0'; c++)
@@ -2617,41 +2914,39 @@ BoardView::_DrawSydney(int64 now)
 // The stopping stations of Seoul's trains. A list longer than its strip
 // travels left until its end shows, rests, and travels back; one that fits
 // stays put. Sydney's go up instead (_DrawStopsScroll). Only these strips
-// are redrawn.
+// are redrawn, and only when they have moved a pixel.
 void
 BoardView::_DrawMarquees(bigtime_t now)
 {
 	if (fBoard == NULL || fMarqueeCount == 0)
 		return;
-	const float kSpeed = 70;	// pixels a second
+	// A board drawn anew has drawn none of its strips yet.
+	if (fMarqueeDrawn != fMarqueeStart) {
+		for (int i = 0; i < fMarqueeCount; i++)
+			fMarqueeShown[i] = -1;
+		fMarqueeDrawn = fMarqueeStart;
+	}
+	fMarqueeNext = now + kLongestSleep;
 	BView* v = fBoardView;
-	fBoard->Lock();
-	BRegion dirty;
+	bool locked = false;
+	fFrameDirty.MakeEmpty();
 	for (int i = 0; i < fMarqueeCount; i++) {
 		Marquee& marquee = fMarquees[i];
-		BRect area = marquee.area;
-		if (marquee.vertical) {
-			_DrawStopsScroll(marquee, now);
-			dirty.Include(area);
+		bigtime_t next;
+		float offset = _MarqueeOffset(marquee, now, &next);
+		if (next < fMarqueeNext)
+			fMarqueeNext = next;
+		// Resting, or a strip that fits: nothing to redraw.
+		if (offset == fMarqueeShown[i])
 			continue;
-		}
-		float overflow = marquee.width - area.Width();
-		float offset = 0;
-		if (overflow > 0) {
-			// Out, rest, back, rest.
-			const float kRest = 1.5f;
-			float travel = overflow / kSpeed;
-			float cycle = 2 * (travel + kRest);
-			float t = fmodf((float)((now - fMarqueeStart) / 1000) / 1000,
-				cycle);
-			if (t < kRest)
-				offset = 0;
-			else if (t < kRest + travel)
-				offset = (t - kRest) * kSpeed;
-			else if (t < 2 * kRest + travel)
-				offset = overflow;
-			else
-				offset = overflow - (t - 2 * kRest - travel) * kSpeed;
+		fMarqueeShown[i] = offset;
+		if (!locked)
+			locked = fBoard->Lock();
+		BRect area = marquee.area;
+		fFrameDirty.Include(area);
+		if (marquee.vertical) {
+			_DrawStopsScroll(marquee, offset);
+			continue;
 		}
 		BRegion clip(area);
 		v->ConstrainClippingRegion(&clip);
@@ -2671,33 +2966,87 @@ BoardView::_DrawMarquees(bigtime_t now)
 		v->DrawString(marquee.text.String(), BPoint(area.left - offset, y));
 		v->SetDrawingMode(B_OP_COPY);
 		v->ConstrainClippingRegion(NULL);
-		dirty.Include(area);
 	}
+	if (!locked)
+		return;
 	v->Sync();
 	fBoard->Unlock();
-	_Invalidate(&dirty);
+	_Invalidate(&fFrameDirty);
 }
 
 
-// A Sydney screen's stations, more than it has lines for: they rest, go up
-// until the last of them sits on the bottom line, rest there, and start
-// again from the top. Called by _DrawMarquees() with the board locked.
+// Where a strip's text is now, in whole pixels, and in *next when it moves
+// on: Seoul's travel left until their end shows, rest, and travel back;
+// Sydney's rest, go up until the last station sits on the bottom line,
+// rest there, and start again from the top.
+float
+BoardView::_MarqueeOffset(const Marquee& marquee, bigtime_t now,
+	bigtime_t* next) const
+{
+	*next = now + kLongestSleep;
+	float t = (float)((now - fMarqueeStart) / 1000) / 1000;
+	BRect area = marquee.area;
+	if (marquee.vertical) {
+		const float kRest = 2.0f;
+		float speed = marquee.lineH * 1.5f;	// pixels a second
+		float overflow = marquee.width - (area.Height() + 1);
+		if (overflow <= 0 || speed <= 0)
+			return 0;
+		float travel = overflow / speed;
+		float cycle = travel + 2 * kRest;
+		float c = fmodf(t, cycle);
+		float rest = -1;
+		float offset = 0;
+		if (c >= kRest + travel) {
+			offset = overflow;
+			rest = cycle - c;
+		} else if (c >= kRest) {
+			offset = floorf((c - kRest) * speed);
+			*next = now + kFrame;
+		} else
+			rest = kRest - c;
+		if (rest >= 0)
+			*next = now + (bigtime_t)(rest * 1000000) + 1000;
+		return offset;
+	}
+
+	const float kSpeed = 70;	// pixels a second
+	const float kRest = 1.5f;
+	float overflow = marquee.width - area.Width();
+	if (overflow <= 0)
+		return 0;
+	// Out, rest, back, rest.
+	float travel = overflow / kSpeed;
+	float cycle = 2 * (travel + kRest);
+	float c = fmodf(t, cycle);
+	float offset;
+	float rest = -1;
+	if (c < kRest) {
+		offset = 0;
+		rest = kRest - c;
+	} else if (c < kRest + travel)
+		offset = (c - kRest) * kSpeed;
+	else if (c < 2 * kRest + travel) {
+		offset = overflow;
+		rest = 2 * kRest + travel - c;
+	} else
+		offset = overflow - (c - 2 * kRest - travel) * kSpeed;
+	if (rest >= 0)
+		*next = now + (bigtime_t)(rest * 1000000) + 1000;
+	else
+		*next = now + kFrame;
+	return floorf(offset);
+}
+
+
+// A Sydney screen's stations, more than it has lines for, moved up by
+// offset pixels (_MarqueeOffset()). Called by _DrawMarquees() with the
+// board locked.
 void
-BoardView::_DrawStopsScroll(const Marquee& marquee, bigtime_t now)
+BoardView::_DrawStopsScroll(const Marquee& marquee, float offset)
 {
 	static const rgb_color kInk = { 28, 28, 30, 255 };
-	const float kRest = 2.0f;
-	float speed = marquee.lineH * 1.5f;	// pixels a second
 	BRect area = marquee.area;
-	float overflow = marquee.width - (area.Height() + 1);
-	float travel = overflow / speed;
-	float t = fmodf((float)((now - fMarqueeStart) / 1000) / 1000,
-		travel + 2 * kRest);
-	float offset = 0;
-	if (t >= kRest + travel)
-		offset = overflow;
-	else if (t >= kRest)
-		offset = floorf((t - kRest) * speed);
 
 	BView* v = fBoardView;
 	BRegion clip(area);

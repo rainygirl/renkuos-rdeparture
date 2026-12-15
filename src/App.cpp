@@ -16,7 +16,15 @@
  * --offset moves the clock.
  *
  * Esc or Q quits, the arrow keys and space change the airport, the gear in
- * the top right corner picks one.
+ * the top right corner picks one, and turns night dimming on and off.
+ *
+ * Settings, in ~/config/settings: RDepartures_settings holds the board's
+ * code; RDepartures_dimming the night dimming, a line each:
+ *
+ *   dim on|off
+ *   from 22:00
+ *   until 07:00
+ *   brightness 30
  */
 
 #include <Application.h>
@@ -63,6 +71,60 @@ save_airport_setting(const char* code)
 }
 
 
+static BPath
+dim_path()
+{
+	BPath path;
+	find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+	path.Append("RDepartures_dimming");
+	return path;
+}
+
+
+// Off, 22:00 to 07:00 at 30 % unless the file says otherwise.
+static DimSchedule
+load_dim()
+{
+	DimSchedule dim;
+	dim.enabled = false;
+	dim.from = 22 * 60;
+	dim.until = 7 * 60;
+	dim.brightness = 30;
+	FILE* file = fopen(dim_path().Path(), "r");
+	if (file == NULL)
+		return dim;
+	char line[128];
+	while (fgets(line, sizeof(line), file) != NULL) {
+		char word[16];
+		int a = 0;
+		int b = 0;
+		if (sscanf(line, "dim %15s", word) == 1)
+			dim.enabled = strcmp(word, "on") == 0;
+		else if (sscanf(line, "from %d:%d", &a, &b) == 2)
+			dim.from = (a * 60 + b) % 1440;
+		else if (sscanf(line, "until %d:%d", &a, &b) == 2)
+			dim.until = (a * 60 + b) % 1440;
+		else if (sscanf(line, "brightness %d", &a) == 1)
+			dim.brightness = a;
+	}
+	fclose(file);
+	return dim;
+}
+
+
+static void
+save_dim(const DimSchedule& dim)
+{
+	FILE* file = fopen(dim_path().Path(), "w");
+	if (file == NULL)
+		return;
+	fprintf(file, "dim %s\nfrom %02d:%02d\nuntil %02d:%02d\nbrightness %d\n",
+		dim.enabled ? "on" : "off", dim.from / 60, dim.from % 60,
+		dim.until / 60, dim.until % 60, dim.brightness);
+	fclose(file);
+}
+
+
 static int
 airport_index(const char* code)
 {
@@ -98,7 +160,10 @@ public:
 			B_NORMAL_WINDOW_FEEL, B_NOT_MOVABLE | B_NOT_RESIZABLE
 				| B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE | B_ASYNCHRONOUS_CONTROLS)
 	{
-		AddChild(new BoardView(Bounds(), airport));
+		BoardView* board = new BoardView(Bounds(), airport);
+		board->SetDimSchedule(load_dim());
+		board->SetDimSaver(save_dim);
+		AddChild(board);
 	}
 
 	virtual void ScreenChanged(BRect frame, color_space mode)

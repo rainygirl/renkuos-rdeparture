@@ -13,6 +13,7 @@
 #include "Data.h"
 
 class BBitmap;
+class BMenu;
 class BMessageRunner;
 
 
@@ -43,6 +44,17 @@ enum {
 
 static const uint32 MSG_TICK = 'tick';
 static const uint32 MSG_SET_AIRPORT = 'sapt';
+
+
+// Night dimming: between `from` and `until` (minutes after local midnight)
+// the board fades down to `brightness` percent, over half an hour at each
+// end. Off unless turned on from the gear menu.
+struct DimSchedule {
+	bool		enabled;
+	int			from;
+	int			until;
+	int			brightness;
+};
 
 
 struct Cell {
@@ -108,6 +120,17 @@ public:
 			// No gear for a screen saver: it cannot be clicked.
 			void			SetShowGear(bool show) { fShowGear = show; }
 			bool			Animating() const;
+			// When Tick() has something to do next, in system_time(): the
+			// next frame while flaps move or text scrolls, else the next
+			// flap to start, language, page or minute. In a window the view
+			// ticks itself only then; a screen saver can sleep until it.
+			bigtime_t		NextTick() const { return fNextTick; }
+
+			void			SetDimSchedule(const DimSchedule& schedule);
+			const DimSchedule& GetDimSchedule() const { return fDim; }
+			// Called with the new schedule when it is changed from the menu.
+			void			SetDimSaver(void (*save)(const DimSchedule&))
+								{ fSaveDim = save; }
 
 private:
 			void			_PickFonts();
@@ -150,6 +173,11 @@ private:
 			void			_DrawGear(BView* view, rgb_color color,
 								rgb_color background);
 			void			_Invalidate(const BRegion* region = NULL);
+			void			_Schedule(bigtime_t now);
+			bigtime_t		_NextMinute(bigtime_t now) const;
+			int				_DimTarget(bigtime_t* until) const;
+			void			_UpdateDim(bigtime_t now);
+			void			_AddDimMenu(BMenu* menu, int lang);
 			void			_DrawIn(BView* view, const char* text, BRect r,
 								float size, rgb_color color, int align,
 								const BFont* latin = NULL);
@@ -170,11 +198,16 @@ private:
 				bool		vertical;
 				float		lineH;
 			};
+			float			_MarqueeOffset(const Marquee& marquee,
+								bigtime_t now, bigtime_t* next) const;
 			void			_DrawStopsScroll(const Marquee& marquee,
-								bigtime_t now);
+								float offset);
 			Marquee			fMarquees[16];
+			float			fMarqueeShown[16];
 			int				fMarqueeCount;
 			bigtime_t		fMarqueeStart;
+			bigtime_t		fMarqueeDrawn;
+			bigtime_t		fMarqueeNext;
 			int				fPhase;
 			int				fFixedPhase;
 			int				fFooter;
@@ -182,8 +215,17 @@ private:
 			bigtime_t		fLastUpdate;
 			bigtime_t		fLastMouse;
 			BRegion			fPending;
+			BRegion			fFrameDirty;
 			bool			fShowGear;
 			BMessageRunner*	fRunner;
+			bool			fRunnerPeriodic;
+			bigtime_t		fNextTick;
+			int64			fShownMinute;
+
+			DimSchedule		fDim;
+			void			(*fSaveDim)(const DimSchedule&);
+			// The black laid over the board on screen, 0 (none) .. 255.
+			int				fDimAlpha;
 
 			BBitmap*		fBoard;
 			BView*			fBoardView;
